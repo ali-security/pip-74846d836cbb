@@ -4,6 +4,9 @@ from unittest import mock
 
 import pytest
 
+from pip._vendor.packaging.version import Version
+
+from pip._internal import self_outdated_check
 from pip._internal.cli.base_command import Command
 from pip._internal.cli.req_command import (
     IndexGroupCommand,
@@ -11,6 +14,8 @@ from pip._internal.cli.req_command import (
     SessionCommandMixin,
 )
 from pip._internal.commands import commands_dict, create_command
+from pip._internal.commands.install import _arg_refers_to_pip
+from pip._internal.self_outdated_check import UpgradePrompt
 
 # These are the expected names of the commands whose classes inherit from
 # IndexGroupCommand.
@@ -95,16 +100,16 @@ def test_index_group_commands() -> None:
 @pytest.mark.parametrize(
     "disable_pip_version_check, no_index, expected_called",
     [
-        # pip_self_version_check() is only called when both
-        # disable_pip_version_check and no_index are False.
+        # The fetch phase only runs when both disable_pip_version_check
+        # and no_index are False.
         (False, False, True),
         (False, True, False),
         (True, False, False),
         (True, True, False),
     ],
 )
-@mock.patch("pip._internal.cli.index_command._pip_self_version_check")
-def test_index_group_handle_pip_version_check(
+@mock.patch("pip._internal.cli.index_command._pip_self_version_check_fetch")
+def test_index_group_pip_version_check(
     mock_version_check: mock.Mock,
     command_name: str,
     disable_pip_version_check: bool,
@@ -112,24 +117,121 @@ def test_index_group_handle_pip_version_check(
     expected_called: bool,
 ) -> None:
     """
-    Test whether pip_self_version_check() is called when
-    handle_pip_version_check() is called, for each of the
-    IndexGroupCommand classes.
+    Test whether the pre-body fetch runs when ``pip_version_check()`` is
+    entered, for each of the IndexGroupCommand classes.
     """
     command = create_command(command_name)
     options = command.parser.get_default_values()
     options.disable_pip_version_check = disable_pip_version_check
     options.no_index = no_index
+    # Return None so the emit branch is a no-op.
+    mock_version_check.return_value = None
 
     # See test test_list_pip_version_check() below.
     if command_name == "list":
         expected_called = False
 
-    command.handle_pip_version_check(options)
+    with command.pip_version_check(options, []):
+        pass
     if expected_called:
         mock_version_check.assert_called_once()
     else:
         mock_version_check.assert_not_called()
+
+
+@mock.patch("pip._internal.cli.index_command._pip_self_version_check_fetch")
+def test_install_pip_version_check_skipped_when_pip_is_a_requirement(
+    mock_version_check: mock.Mock,
+) -> None:
+    """``pip install pip`` must skip the self-version check: the running pip
+    may be replaced before emit."""
+    command = create_command("install")
+    options = command.parser.get_default_values()
+    options.disable_pip_version_check = False
+    options.no_index = False
+
+    with command.pip_version_check(options, ["pip"]):
+        pass
+    mock_version_check.assert_not_called()
+
+    with command.pip_version_check(options, ["pip==25.0"]):
+        pass
+    mock_version_check.assert_not_called()
+
+    with command.pip_version_check(options, ["some-other-pkg"]):
+        pass
+    mock_version_check.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "arg, expected",
+    [
+        ("pip", True),
+        ("PIP", True),
+        ("pip==25.0", True),
+        ("pip[extra]>=24", True),
+        ("pip @ https://example.com/pip-25.0-py3-none-any.whl", True),
+        ("pip-tools", False),
+        ("some-other-pkg", False),
+        ("--not-a-requirement", False),
+    ],
+)
+def test_arg_refers_to_pip(arg: str, expected: bool) -> None:
+    assert _arg_refers_to_pip(arg) is expected
+
+
+def test_install_pip_version_check_runs_before_command_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The self-version check must do all of its work (installed distribution
+    lookup, remote version fetch, state handling) before the command body
+    runs, as ``pip install`` may overwrite pip's own modules. Only the
+    already computed prompt may be emitted afterwards.
+    """
+    command = create_command("install")
+    options = command.parser.get_default_values()
+    options.disable_pip_version_check = False
+    options.no_index = False
+
+    mock_state = mock.Mock()
+    mock_state.get.return_value = None
+    monkeypatch.setattr(
+        self_outdated_check, "SelfCheckState", mock.Mock(return_value=mock_state)
+    )
+    monkeypatch.setattr(self_outdated_check, "check_externally_managed", lambda: None)
+    installed_dist = mock.Mock(version=Version("1.0"), installer="pip")
+    monkeypatch.setattr(
+        self_outdated_check,
+        "get_default_environment",
+        lambda: mock.Mock(get_distribution=mock.Mock(return_value=installed_dist)),
+    )
+    get_remote_version = mock.Mock(return_value="99.0")
+    monkeypatch.setattr(
+        self_outdated_check, "_get_current_remote_pip_version", get_remote_version
+    )
+    emitted: list[object] = []
+    monkeypatch.setattr(
+        self_outdated_check, "pip_self_version_check_emit", emitted.append
+    )
+
+    # Stands in for code from a pip that the command body has overwritten.
+    replaced = mock.Mock(side_effect=AssertionError("ran after the command body"))
+
+    with command.pip_version_check(options, ["some-pkg"]):
+        # The command body: the check already ran, nothing emitted yet.
+        get_remote_version.assert_called_once()
+        assert emitted == []
+        for name in (
+            "SelfCheckState",
+            "check_externally_managed",
+            "get_default_environment",
+            "_get_current_remote_pip_version",
+        ):
+            monkeypatch.setattr(self_outdated_check, name, replaced)
+
+    replaced.assert_not_called()
+    assert emitted == [UpgradePrompt(old="1.0", new="99.0")]
 
 
 def test_requirement_commands() -> None:
@@ -144,7 +246,7 @@ def test_requirement_commands() -> None:
 
 
 @pytest.mark.parametrize("flag", ["", "--outdated", "--uptodate"])
-@mock.patch("pip._internal.cli.index_command._pip_self_version_check")
+@mock.patch("pip._internal.cli.index_command._pip_self_version_check_fetch")
 @mock.patch.dict(os.environ, {"PIP_DISABLE_PIP_VERSION_CHECK": "no"})
 def test_list_pip_version_check(version_check_mock: mock.Mock, flag: str) -> None:
     """
