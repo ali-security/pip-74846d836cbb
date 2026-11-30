@@ -115,7 +115,10 @@ jobs:
 
       - run: pip install nox
       - run: nox -s vendoring
-      - run: git diff --exit-code
+      # Sealed CVE-2026-133949: certifi/cacert.pem carries a patched trust store
+      # while vendor.txt keeps certifi==2025.7.14, so re-vendoring certifi
+      # always differs; exclude only certifi from the consistency diff.
+      - run: git diff --exit-code -- . ':(exclude)src/pip/_vendor/certifi'
 
   tests-unix:
     name: tests / ${{ matrix.python.key || matrix.python }} / ${{ matrix.os }}
