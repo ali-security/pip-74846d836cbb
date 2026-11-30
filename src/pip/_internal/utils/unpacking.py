@@ -92,8 +92,9 @@ def is_within_directory(
         abs_directory = os.path.abspath(directory)
         abs_target = os.path.abspath(target)
 
-    prefix = os.path.commonprefix([abs_directory, abs_target])
-    return prefix == abs_directory
+    return abs_target == abs_directory or abs_target.startswith(
+        os.path.join(abs_directory, "")
+    )
 
 
 def _get_default_mode_plus_executable() -> int:

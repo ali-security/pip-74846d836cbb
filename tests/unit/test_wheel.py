@@ -8,6 +8,7 @@ import os
 import pathlib
 import sys
 import textwrap
+from dataclasses import replace
 from email import message_from_string
 from pathlib import Path
 from typing import cast
@@ -461,6 +462,32 @@ class TestInstallUnpackedWheel:
         bin_dir = "Scripts" if WINDOWS else "bin"
         assert os.path.exists(os.path.join(tmpdir, "some", "path", bin_dir))
         assert os.path.exists(os.path.join(tmpdir, "some", "path", "my_data"))
+
+    def test_install_root_data_scheme(self, data: TestData, tmp_path: Path) -> None:
+        self.prep(data, tmp_path)
+        data_file = tmp_path / "root-data" / "data_file"
+        # Use a root scheme while keeping every destination under tmp_path.
+        data_path = data_file.relative_to(tmp_path.anchor).as_posix()
+        self.scheme = replace(self.scheme, data=tmp_path.anchor)
+        self.wheelpath = make_wheel(
+            self.name,
+            "1.2.0",
+            extra_data_files={f"data/{data_path}": "some data"},
+        ).save_to_dir(str(tmp_path))
+
+        wheel.install_wheel(
+            self.name,
+            self.wheelpath,
+            scheme=self.scheme,
+            req_description=str(self.req),
+        )
+
+        assert data_file.read_text() == "some data"
+        record_path = os.path.relpath(data_file, self.scheme.purelib).replace(
+            os.sep, "/"
+        )
+        with open(os.path.join(self.dest_dist_info, "RECORD"), newline="") as record:
+            assert record_path in {row[0] for row in csv.reader(record)}
 
     def test_dist_info_contains_empty_dir(self, data: TestData, tmpdir: Path) -> None:
         """
