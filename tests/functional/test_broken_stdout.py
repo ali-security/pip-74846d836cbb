@@ -16,9 +16,12 @@ def setup_broken_stdout_test(
     # Call close() on stdout to cause a broken pipe.
     assert proc.stdout is not None
     proc.stdout.close()
-    returncode = proc.wait()
     assert proc.stderr is not None
+    # Drain stderr before waiting: with an unread stderr PIPE, verbose output
+    # can fill the OS pipe buffer and deadlock child and parent (seen on
+    # Windows with CPython 3.13+).
     stderr = proc.stderr.read().decode("utf-8")
+    returncode = proc.wait()
 
     expected_msg = "ERROR: Pipe to stdout was broken"
     if deprecated_python:

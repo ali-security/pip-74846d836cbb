@@ -1,0 +1,7 @@
+# Constraints for the release-era test-dependency install in ci.yml.
+# wheel 0.46.0/0.46.1 were yanked after pip 25.2's release (the time machine
+# still serves them) and every later wheel declares a dependency on packaging,
+# which surfaces as an extra "wheel ... requires packaging" line in the
+# tests/functional/test_check.py and test_install_check.py expectations.
+# At release time pip resolved wheel 0.45.1.
+wheel<0.46

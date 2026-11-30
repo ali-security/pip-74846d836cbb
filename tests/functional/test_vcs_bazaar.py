@@ -3,7 +3,6 @@ Contains functional tests of the Bazaar class.
 """
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,7 @@ from tests.lib import PipTestEnvironment, is_bzr_installed, need_bzr
 
 
 @pytest.mark.skipif(
-    sys.platform == "win32" or "CI" not in os.environ,
+    "CI" not in os.environ,
     reason="Bazaar is only required under CI",
 )
 def test_ensure_bzr_available() -> None:

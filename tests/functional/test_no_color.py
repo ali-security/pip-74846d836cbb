@@ -13,7 +13,10 @@ from tests.lib import PipTestEnvironment
 
 
 @pytest.mark.network
-@pytest.mark.skipif(shutil.which("script") is None, reason="no 'script' executable")
+@pytest.mark.skipif(
+    shutil.which("script") is None,
+    reason="no 'script' executable (POSIX terminal-typescript tool; Windows has none)",
+)
 def test_no_color(script: PipTestEnvironment) -> None:
     """Ensure colour output disabled when --no-color is passed."""
     # Using 'script' in this test allows for transparently testing pip's output

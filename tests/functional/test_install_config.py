@@ -401,7 +401,10 @@ def flags(
         keyring_provider not in [None, "auto"]
         and keyring_provider_implementation != keyring_provider
     ):
-        pytest.skip()
+        pytest.skip(
+            "keyring provider and keyring implementation differ; "
+            "combination not exercised by design"
+        )
 
     flags = []
     if keyring_provider is not None:

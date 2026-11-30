@@ -1,15 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-    tags:
-      # Tags for all potential release numbers till 2030.
-      - "2[0-9].[0-3]" # 20.0 -> 29.3
-      - "2[0-9].[0-3].[0-9]+" # 20.0.0 -> 29.3.[0-9]+
-  pull_request:
-  schedule:
-    - cron: 0 0 * * MON # Run every Monday at 00:00 UTC
   workflow_dispatch:
     # allow manual runs on branches without a PR
 
@@ -17,6 +8,15 @@ env:
   # The "FORCE_COLOR" variable, when set to 1,
   # tells Nox to colorize itself.
   FORCE_COLOR: "1"
+  # pyproject addopts force --color=yes; plain output keeps the pytest
+  # summary counts machine-readable in the job logs.
+  PYTEST_ADDOPTS: "--color=no"
+  # Keep git from spawning background maintenance in the VCS test repos.
+  GIT_CONFIG_COUNT: "2"
+  GIT_CONFIG_KEY_0: maintenance.auto
+  GIT_CONFIG_VALUE_0: "false"
+  GIT_CONFIG_KEY_1: gc.auto
+  GIT_CONFIG_VALUE_1: "0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -26,17 +26,21 @@ jobs:
   docs:
     name: docs
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: pip install nox
       - run: nox -s docs
 
   determine-changes:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     outputs:
       tests: ${{ steps.filter.outputs.tests }}
       vendoring: ${{ steps.filter.outputs.vendoring }}
@@ -65,6 +69,7 @@ jobs:
   packaging:
     name: packaging / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [ubuntu-22.04, windows-latest]
@@ -74,6 +79,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Set up git credentials
         run: |
           git config --global user.email "pypa-dev@googlegroups.com"
@@ -87,6 +94,11 @@ jobs:
   vendoring:
     name: vendoring
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    # Release-era toolchain: on today's "3.x" (3.15) with current PyPI
+    # the vendoring sync drops tomli/LICENSE-HEADER and `git diff` fails.
+    env:
+      PIP_INDEX_URL: https://:2025-07-30T21:50:13Z@time-machines-pypi.sealsecurity.io/
 
     needs: [determine-changes]
     if: >-
@@ -97,7 +109,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - run: pip install nox
       - run: nox -s vendoring
@@ -106,6 +120,7 @@ jobs:
   tests-unix:
     name: tests / ${{ matrix.python.key || matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
 
     needs: [determine-changes]
     if: >-
@@ -113,9 +128,9 @@ jobs:
       github.event_name != 'pull_request'
 
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-13, macos-latest]
+        os: [ubuntu-22.04, macos-15-intel, macos-latest]
         python:
           - "3.9"
           - "3.10"
@@ -130,23 +145,38 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install Ubuntu dependencies
         if: matrix.os == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install bzr
+          sudo apt-get install bzr subversion mercurial
 
       - name: Install MacOS dependencies
         if: runner.os == 'macOS'
         run: |
-          DEPS=breezy
+          DEPS="breezy mercurial"
           if ! which svn; then
             DEPS="${DEPS} subversion"
           fi
           brew install ${DEPS}
 
       - run: pip install nox
+
+      # Populate the nox venv and tests/data/common_wheels from the
+      # release-era index, with wheel held below the later-yanked 0.46.x
+      # (see the constraints file): newer wheel depends on packaging, which
+      # breaks the tests/functional/test_check.py expectations. Step-scoped
+      # so PIP_* does not leak into pip's own test subprocesses; the test
+      # steps below reuse the venv (reuse_existing_virtualenvs) and the
+      # common-wheels cache.
+      - name: Install release-era test dependencies
+        run: nox -s test-${{ matrix.python.key || matrix.python }} --install-only
+        env:
+          PIP_INDEX_URL: https://:2025-07-30T21:50:13Z@time-machines-pypi.sealsecurity.io/
+          PIP_CONSTRAINT: .github/release-era-test-constraints.txt
 
       # Main check
       - name: Run unit tests
@@ -164,6 +194,7 @@ jobs:
   tests-windows:
     name: tests / ${{ matrix.python }} / ${{ matrix.os }} / ${{ matrix.group.number }}
     runs-on: ${{ matrix.os }}-latest
+    timeout-minutes: 45
 
     needs: [determine-changes]
     if: >-
@@ -171,7 +202,7 @@ jobs:
       github.event_name != 'pull_request'
 
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         os: [Windows]
         python:
@@ -200,8 +231,60 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Bazaar is not on the Windows image either: install breezy into its
+      # own venv (on a separate Python so the tested interpreter stays clean)
+      # and expose only its launcher, as bzr.exe, on PATH.
+      - uses: actions/setup-python@v5
+        id: bzr-python
+        with:
+          python-version: "3.12"
+          update-environment: false
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install Windows Bazaar (breezy)
+        shell: pwsh
+        run: |
+          & "${{ steps.bzr-python.outputs.python-path }}" -m venv D:\bzr-venv
+          D:\bzr-venv\Scripts\python.exe -m pip install breezy
+          New-Item -ItemType Directory -Force D:\bzr-bin | Out-Null
+          Copy-Item D:\bzr-venv\Scripts\brz.exe D:\bzr-bin\bzr.exe
+          D:\bzr-bin\bzr.exe version
+          "D:\bzr-bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      # The Windows image no longer ships Subversion or Mercurial; install
+      # them so the VCS tests run instead of skipping.
+      - name: Install Windows VCS dependencies
+        shell: pwsh
+        run: |
+          # The community feed drops connections now and then (and choco can
+          # exit 0 having installed nothing), so retry until both binaries exist.
+          foreach ($i in 1..4) {
+            choco install -y --no-progress sliksvn hg
+            if ((Test-Path "C:\Program Files\SlikSvn\bin\svn.exe") -and
+                (Test-Path "C:\Program Files\Mercurial\hg.exe")) { break }
+            if ($i -eq 4) { Write-Error "svn/hg install failed"; exit 1 }
+            Start-Sleep -Seconds 30
+          }
+          "C:\Program Files\SlikSvn\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\Program Files\Mercurial" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - run: pip install nox
+
+      # Populate the nox venv and tests/data/common_wheels from the
+      # release-era index, with wheel held below the later-yanked 0.46.x
+      # (see the constraints file): newer wheel depends on packaging, which
+      # breaks the tests/functional/test_check.py expectations. Step-scoped
+      # so PIP_* does not leak into pip's own test subprocesses; the test
+      # steps below reuse the venv (reuse_existing_virtualenvs) and the
+      # common-wheels cache.
+      - name: Install release-era test dependencies
+        run: nox -s test-${{ matrix.python }} --install-only
+        env:
+          PIP_INDEX_URL: https://:2025-07-30T21:50:13Z@time-machines-pypi.sealsecurity.io/
+          PIP_CONSTRAINT: .github/release-era-test-constraints.txt
 
       # Main check
       - name: Run unit tests (group 1)
@@ -219,6 +302,7 @@ jobs:
 
   tests-zipapp:
     name: tests / zipapp
+    timeout-minutes: 50
     # The macos-latest (M1) runners are the fastest available on GHA, even
     # beating out the ubuntu-latest runners. The zipapp tests are slow by
     # nature, and we don't care where they run, so we pick the fastest one.
@@ -234,11 +318,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install MacOS dependencies
-        run: brew install breezy subversion
+        run: brew install breezy subversion mercurial
 
       - run: pip install nox
+
+      # Populate the nox venv and tests/data/common_wheels from the
+      # release-era index, with wheel held below the later-yanked 0.46.x
+      # (see the constraints file): newer wheel depends on packaging, which
+      # breaks the tests/functional/test_check.py expectations. Step-scoped
+      # so PIP_* does not leak into pip's own test subprocesses; the test
+      # steps below reuse the venv (reuse_existing_virtualenvs) and the
+      # common-wheels cache.
+      - name: Install release-era test dependencies
+        run: nox -s test-3.10 --install-only
+        env:
+          PIP_INDEX_URL: https://:2025-07-30T21:50:13Z@time-machines-pypi.sealsecurity.io/
+          PIP_CONSTRAINT: .github/release-era-test-constraints.txt
 
       # Main check
       - name: Run integration tests
@@ -262,6 +361,7 @@ jobs:
       - vendoring
 
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
 
     steps:
       - name: Decide whether the needed jobs succeeded or failed
